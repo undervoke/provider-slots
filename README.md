@@ -1,8 +1,20 @@
 # provider-slots
 
-A Pi extension and OpenCode plugin that register additional providers and select one by remaining quota.
+A Pi extension that adds accounts to a provider and picks one per session by remaining quota.
 
-Each session stays on the provider it was first given. A new session goes to the candidate with the most remaining quota for the time left until its reset, skipping candidates below a configured floor and rotating on ties. One host-independent core holds this policy; the Pi extension and the OpenCode plugin only connect it to each host. Credentials stay in each host's own store.
+Each session stays on the account it was given until it goes an hour without a model call or the provider rejects that account, which the session then skips for the hour. A new or idle session goes to the account with the most long-window quota left for the time until that window resets, skipping accounts whose five-hour or weekly window is at or below a fixed floor. A host-independent core holds this policy; the Pi extension only connects it to Pi. Credentials stay in the host's own store.
+
+## Pi
+
+```sh
+pi install git:github.com/undervoke/provider-slots
+```
+
+Covers `openai-codex`, `opencode-go`, and `commandcode` when a Command Code provider is installed. The canonical provider is the first slot; each extra slot is a provider id such as `openai-codex02` that holds only a login.
+
+- `/slots add <provider>` adds the next slot; log in to it with `/login <slot>`.
+- `/logout` removes a slot: pick it from the list.
+- `/slots` shows each slot's quota and the slot the current session uses.
 
 Independent, unofficial project, not affiliated with Pi, OpenCode, or any model provider.
 

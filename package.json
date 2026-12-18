@@ -1,0 +1,16 @@
+{
+  "name": "provider-slots",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi extension that adds accounts to a provider and picks one per session by remaining quota",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./pi/index.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
