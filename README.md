@@ -1,4 +1,4 @@
-# undervoke-provider-slots
+# provider-slots
 
 A Pi extension and OpenCode plugin that register additional providers and select one by remaining quota.
 
