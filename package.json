@@ -2,15 +2,22 @@
   "name": "provider-slots",
   "version": "0.1.0",
   "private": true,
-  "description": "Pi extension that adds accounts to a provider and picks one per session by remaining quota",
+  "description": "Pi extension and OpenCode plugin that pick one of a provider's accounts per session by remaining quota",
   "license": "MIT",
   "type": "module",
   "keywords": ["pi-package"],
+  "exports": {
+    "./server": "./opencode/index.ts"
+  },
   "pi": {
     "extensions": ["./pi/index.ts"]
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": { "optional": true },
+    "@earendil-works/pi-coding-agent": { "optional": true }
   }
 }
