@@ -18,11 +18,12 @@ const CREDENTIAL_HEADERS = new Set(["authorization", "x-api-key", "api-key", "ch
 
 type Entry = { type: string; timestamp: string; customType?: string; data?: unknown }
 type Call = { provider?: string; slot?: string; rejected?: string }
+type Resolved = NonNullable<Awaited<ReturnType<ModelRuntime["getAuth"]>>>
 
 // What this session's calls within IDLE_MS say about provider: the slot of the
-// last call unless the provider rejected it, and every slot rejected since.
-// Slots outside `known` are ignored: a session file can come from elsewhere,
-// and resolving a foreign id would send another provider's key.
+// last call unless the provider rejected that slot after it, and every slot
+// rejected. Slots outside `known` are ignored: a session file can come from
+// elsewhere, and resolving a foreign id would send another provider's key.
 function binding(entries: readonly Entry[], provider: string, known: readonly string[], now: number) {
   let slot: string | undefined
   let last = true
@@ -33,8 +34,11 @@ function binding(entries: readonly Entry[], provider: string, known: readonly st
     if (type !== "custom" || customType !== ENTRY || call?.provider !== provider) continue
     if (now - Date.parse(timestamp) >= IDLE_MS) break
     if (call.rejected) rejected.add(call.rejected)
-    else if (last && call.slot && known.includes(call.slot)) slot = call.slot
-    last = false
+    else if (last) {
+      last = false
+      // `rejected` holds only rejections that came after this call so far.
+      if (call.slot && known.includes(call.slot) && !rejected.has(call.slot)) slot = call.slot
+    }
   }
   return { slot, rejected }
 }
@@ -51,7 +55,7 @@ export default async function providerSlots(pi: ExtensionAPI) {
   })
   const bases = new Map<string, Provider>()
   const aliases = new Set<string>()
-  const pending = new Map<string, Promise<string>>()
+  const pending = new Map<string, Promise<{ slot: string; resolved: Resolved }>>()
   let session: ExtensionContext["sessionManager"]
 
   const isAlias = (provider: string, id: string) => new RegExp(`^${provider}\\d{2}$`).test(id)
@@ -68,22 +72,23 @@ export default async function providerSlots(pi: ExtensionAPI) {
       return auth?.apiKey ? { apiKey: auth.apiKey, headers: auth.headers } : undefined
     })
 
-  const resolves = (slot: string) => accounts.getAuth(slot).then(result => !!result?.auth.apiKey, () => false)
+  const resolve = (slot: string) => accounts.getAuth(slot).then(result => (result?.auth.apiKey ? result : undefined), () => undefined)
 
   // Keeps the session's slot while its last call is recent and its auth still
   // resolves; otherwise chooses among the slots this session has not seen
-  // rejected. Records the call either way.
-  function slotFor(provider: string): Promise<string> {
+  // rejected. Concurrent calls share the choice and its auth, which no single
+  // caller's cancellation stops; each call records itself when it dispatches.
+  function slotFor(provider: string) {
     return once(pending, provider, async () => {
       const known = await slots(provider)
       const { slot: bound, rejected } = binding(session.getEntries(), provider, known, Date.now())
-      let slot = bound && (await resolves(bound)) ? bound : undefined
-      if (!slot) {
-        slot = choose(KINDS[provider], await quotas(provider, known.filter(id => !rejected.has(id))), Date.now())
-        if (!slot) throw new Error(`${provider}: no slot can take this session; see /slots`)
-      }
-      pi.appendEntry(ENTRY, { provider, slot })
-      return slot
+      const kept = bound && (await resolve(bound))
+      if (bound && kept) return { slot: bound, resolved: kept }
+      const slot = choose(KINDS[provider], await quotas(provider, known.filter(id => !rejected.has(id))), Date.now())
+      if (!slot) throw new Error(`${provider}: no slot can take this session; see /slots`)
+      const resolved = await resolve(slot)
+      if (!resolved) throw new Error(`${slot}: not logged in`)
+      return { slot, resolved }
     })
   }
 
@@ -117,9 +122,11 @@ export default async function providerSlots(pi: ExtensionAPI) {
     }
     const send = (simple: boolean) => (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) =>
       lazyStream(model, async () => {
-        const slot = await slotFor(base.id)
-        const resolved = await accounts.getAuth(slot, { signal: options?.signal })
-        if (!resolved?.auth.apiKey) throw new Error(`${slot}: not logged in`)
+        const { slot, resolved } = await slotFor(base.id)
+        // Only a dispatched call keeps the session on its slot. This records it
+        // as the shared choice settles; the dispatch below does not await.
+        options?.signal?.throwIfAborted()
+        pi.appendEntry(ENTRY, { provider: base.id, slot })
         const { apiKey, headers, baseUrl } = resolved.auth
         const inherited = Object.entries(options?.headers ?? {}).filter(([name]) => !CREDENTIAL_HEADERS.has(name.toLowerCase()))
         const request: SimpleStreamOptions = {
