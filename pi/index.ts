@@ -5,8 +5,8 @@
 import { join } from "node:path"
 import { ModelRuntime, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { lazyStream, type Api, type Model, type Provider, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai"
-import { readQuota, type Kind, type Quota } from "../core/quota.ts"
-import { IDLE_MS, choose, once, rate, type Measured } from "../core/select.ts"
+import type { Kind } from "../core/quota.ts"
+import { IDLE_MS, choose, describe, measure, once } from "../core/select.ts"
 
 const KINDS: Record<string, Kind> = { "openai-codex": "openai", "opencode-go": "opencode-go", commandcode: "commandcode" }
 const ENTRY = "provider-slots"
@@ -62,18 +62,11 @@ export default async function providerSlots(pi: ExtensionAPI) {
     return [provider, ...(await stored()).filter(id => isAlias(provider, id)).sort()]
   }
 
-  async function measure(provider: string, list: readonly string[]): Promise<Measured[]> {
-    return Promise.all(list.map(async slot => {
-      const auth = await accounts.getAuth(slot).then(result => result?.auth, () => undefined)
-      if (!auth?.apiKey) return { slot, error: "no usable login" }
-      try {
-        return { slot, quota: await readQuota(KINDS[provider], { apiKey: auth.apiKey, headers: auth.headers }) }
-      } catch (error) {
-        // readQuota's messages never quote request values.
-        return { slot, error: (error as Error).message }
-      }
-    }))
-  }
+  const quotas = (provider: string, list: readonly string[]) =>
+    measure(KINDS[provider], list, async slot => {
+      const auth = (await accounts.getAuth(slot))?.auth
+      return auth?.apiKey ? { apiKey: auth.apiKey, headers: auth.headers } : undefined
+    })
 
   const resolves = (slot: string) => accounts.getAuth(slot).then(result => !!result?.auth.apiKey, () => false)
 
@@ -86,7 +79,7 @@ export default async function providerSlots(pi: ExtensionAPI) {
       const { slot: bound, rejected } = binding(session.getEntries(), provider, known, Date.now())
       let slot = bound && (await resolves(bound)) ? bound : undefined
       if (!slot) {
-        slot = choose(KINDS[provider], await measure(provider, known.filter(id => !rejected.has(id))), Date.now())
+        slot = choose(KINDS[provider], await quotas(provider, known.filter(id => !rejected.has(id))), Date.now())
         if (!slot) throw new Error(`${provider}: no slot can take this session; see /slots`)
       }
       pi.appendEntry(ENTRY, { provider, slot })
@@ -206,9 +199,7 @@ export default async function providerSlots(pi: ExtensionAPI) {
             const { slot, rejected } = binding(ctx.sessionManager.getEntries(), id, known, now)
             const refused = rejected.size ? `; rejected: ${[...rejected].join(", ")}` : ""
             lines.push(`${id} (this session: ${slot ?? "none"}${refused})`)
-            for (const { slot, quota, error } of await measure(id, known)) {
-              lines.push(`  ${slot}: ${error ?? describe(KINDS[id], quota!, now)}`)
-            }
+            for (const measured of await quotas(id, known)) lines.push(`  ${measured.slot}: ${describe(KINDS[id], measured, now)}`)
           }
           ctx.ui.notify(lines.join("\n"), "info")
         } else {
@@ -219,13 +210,4 @@ export default async function providerSlots(pi: ExtensionAPI) {
       }
     },
   })
-}
-
-function describe(kind: Kind, quota: Quota, now: number): string {
-  const parts: string[] = []
-  if (quota.fiveHour !== undefined) parts.push(`5h ${Math.round(quota.fiveHour)}%`)
-  if (quota.weekly !== undefined) parts.push(`week ${Math.round(quota.weekly)}%`)
-  parts.push(`${Math.round(quota.remaining)}${kind === "commandcode" ? " credits" : "%"} until ${new Date(quota.resetsAt).toISOString().slice(0, 10)}`)
-  const value = rate(kind, quota, now)
-  return `${parts.join(", ")}: ${typeof value === "number" ? "eligible" : value}`
 }
