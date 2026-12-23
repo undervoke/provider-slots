@@ -66,6 +66,15 @@ export default async function providerSlots(pi: ExtensionAPI) {
     return [provider, ...(await stored()).filter(id => isAlias(provider, id)).sort()]
   }
 
+  // The lowest-numbered alias without a stored login.
+  function nextAlias(provider: string, ids: readonly string[]): string {
+    let n = 2
+    let id: string
+    do id = `${provider}${String(n++).padStart(2, "0")}`
+    while (ids.includes(id))
+    return id
+  }
+
   const quotas = (provider: string, list: readonly string[]) =>
     measure(KINDS[provider], list, async slot => {
       const auth = (await accounts.getAuth(slot))?.auth
@@ -192,10 +201,7 @@ export default async function providerSlots(pi: ExtensionAPI) {
           const base = bases.get(provider)
           if (!base) throw new Error(`Usage: /slots add <${[...bases.keys()].join("|")}>`)
           // Reuses an alias that was added but never logged in.
-          const ids = new Set(await stored())
-          let n = 2
-          while (ids.has(`${provider}${String(n).padStart(2, "0")}`)) n++
-          const id = `${provider}${String(n).padStart(2, "0")}`
+          const id = nextAlias(provider, await stored())
           if (!aliases.has(id)) addAlias(id, base)
           ctx.ui.notify(`Added ${id}. Log in with /login ${id}; remove it later with /logout.`, "info")
         } else if (!action) {
