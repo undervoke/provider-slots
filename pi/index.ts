@@ -214,10 +214,8 @@ export default async function providerSlots(pi: ExtensionAPI) {
       name: `${registry.getProviderDisplayName(id)} (${id}${SUFFIX})`,
       auth: {
         apiKey: {
+          // Without `login`: hosts offer to sign in to every provider that has one.
           name: source,
-          login: async () => {
-            throw new Error(`log in to ${id} or one of its slots, such as ${id}02`)
-          },
           check: async () => ((await ready(id, registry)) ? { type: "api_key", source } : undefined),
           resolve: async () => ((await ready(id, registry)) ? { auth: {}, source } : undefined),
         },
