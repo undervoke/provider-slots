@@ -124,34 +124,36 @@ export default async function providerSlots(pi: ExtensionAPI) {
     aliases.add(id)
   }
 
+  // Sends one call of `base` through the session's slot.
+  const send = (base: Provider, simple: boolean) => (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) =>
+    lazyStream(model, async () => {
+      const { slot, resolved } = await slotFor(base.id)
+      // Only a dispatched call keeps the session on its slot. This records it
+      // as the shared choice settles; the dispatch below does not await.
+      options?.signal?.throwIfAborted()
+      pi.appendEntry(ENTRY, { provider: base.id, slot })
+      const { apiKey, headers, baseUrl } = resolved.auth
+      const inherited = Object.entries(options?.headers ?? {}).filter(([name]) => !CREDENTIAL_HEADERS.has(name.toLowerCase()))
+      const request: SimpleStreamOptions = {
+        ...options,
+        apiKey,
+        headers: { ...Object.fromEntries(inherited), ...headers },
+        env: { ...options?.env, ...resolved.env },
+        // A rejected credential leaves this session's next choice.
+        onResponse: (response, responseModel) => {
+          if (response.status === 401 || response.status === 403) pi.appendEntry(ENTRY, { provider: base.id, rejected: slot })
+          return options?.onResponse?.(response, responseModel)
+        },
+      }
+      const target = baseUrl ? { ...model, baseUrl } : model
+      return simple ? base.streamSimple(target, context, request) : base.stream(target, context, request)
+    }, undefined, options?.signal)
+
   function route(base: Provider): Provider {
     const configured = async () => {
       for (const slot of await slots(base.id)) if (await accounts.checkAuth(slot).catch(() => undefined)) return true
       return false
     }
-    const send = (simple: boolean) => (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) =>
-      lazyStream(model, async () => {
-        const { slot, resolved } = await slotFor(base.id)
-        // Only a dispatched call keeps the session on its slot. This records it
-        // as the shared choice settles; the dispatch below does not await.
-        options?.signal?.throwIfAborted()
-        pi.appendEntry(ENTRY, { provider: base.id, slot })
-        const { apiKey, headers, baseUrl } = resolved.auth
-        const inherited = Object.entries(options?.headers ?? {}).filter(([name]) => !CREDENTIAL_HEADERS.has(name.toLowerCase()))
-        const request: SimpleStreamOptions = {
-          ...options,
-          apiKey,
-          headers: { ...Object.fromEntries(inherited), ...headers },
-          env: { ...options?.env, ...resolved.env },
-          // A rejected credential leaves this session's next choice.
-          onResponse: (response, responseModel) => {
-            if (response.status === 401 || response.status === 403) pi.appendEntry(ENTRY, { provider: base.id, rejected: slot })
-            return options?.onResponse?.(response, responseModel)
-          },
-        }
-        const target = baseUrl ? { ...model, baseUrl } : model
-        return simple ? base.streamSimple(target, context, request) : base.stream(target, context, request)
-      }, undefined, options?.signal)
     return {
       ...base,
       [ROUTED]: true,
@@ -171,12 +173,13 @@ export default async function providerSlots(pi: ExtensionAPI) {
       getModels: () => base.getModels(),
       refreshModels: base.refreshModels?.bind(base),
       filterModels: base.filterModels?.bind(base),
-      stream: send(false),
-      streamSimple: send(true),
+      stream: send(base, false),
+      streamSimple: send(base, true),
     } as Provider
   }
 
-  pi.on("session_start", async (_event, ctx) => {
+  // Routes each covered provider.
+  async function attach(ctx: ExtensionContext) {
     session = ctx.sessionManager
     const ids = await stored()
     for (const provider of Object.keys(KINDS)) {
@@ -192,7 +195,9 @@ export default async function providerSlots(pi: ExtensionAPI) {
       addAlias(nextAlias(provider, ids), base)
       pi.registerProvider(route(base))
     }
-  })
+  }
+
+  pi.on("session_start", (_event, ctx) => attach(ctx))
 
   pi.registerCommand("slots", {
     description: "Provider slots: /slots shows them, /slots add <provider> adds one",
