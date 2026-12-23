@@ -10,8 +10,13 @@ import { IDLE_MS, choose, describe, measure, once } from "../core/select.ts"
 
 const KINDS: Record<string, Kind> = { "openai-codex": "openai", "opencode-go": "opencode-go", commandcode: "commandcode" }
 const ENTRY = "provider-slots"
-// Marks a routed provider, so a reload routes the unrouted provider again.
+// Marks a routed provider with the load that made it and with what it
+// displaced. Another load's copy is a reload's leftover, bound to a session
+// that is gone, or belongs to a session that shares Pi's runtime.
 const ROUTED = Symbol.for("provider-slots.routed")
+// The key a routed provider resolves where Pi builds a models.json
+// `authHeader` from it; `send` puts the slot's key in its place.
+const STAND_IN = "provider-slots"
 // Request headers that carry or select an account. The chosen slot's auth
 // replaces them, so a models.json header cannot send another account's key.
 const CREDENTIAL_HEADERS = new Set(["authorization", "x-api-key", "api-key", "chatgpt-account-id"])
@@ -19,6 +24,29 @@ const CREDENTIAL_HEADERS = new Set(["authorization", "x-api-key", "api-key", "ch
 type Entry = { type: string; timestamp: string; customType?: string; data?: unknown }
 type Call = { provider?: string; slot?: string; rejected?: string }
 type Resolved = NonNullable<Awaited<ReturnType<ModelRuntime["getAuth"]>>>
+type Registry = ExtensionContext["modelRegistry"]
+// What Pi held for a provider when a routed copy took its place.
+type Displaced = {
+  config: ReturnType<Registry["getRegisteredProviderConfig"]>
+  native: ReturnType<Registry["getRegisteredNativeProvider"]>
+}
+type Routed = Provider & { [ROUTED]?: Displaced & { load: symbol } }
+
+const withoutCredentials = <T>(headers: Record<string, T> | undefined): Record<string, T> =>
+  Object.fromEntries(Object.entries(headers ?? {}).filter(([name]) => !CREDENTIAL_HEADERS.has(name.toLowerCase())))
+
+const bearsStandIn = (headers: Record<string, unknown> | undefined) => Object.values(headers ?? {}).includes(`Bearer ${STAND_IN}`)
+
+// `provider` with an API key auth that resolves no headers.
+function withoutAuthHeaders(provider: Provider): Provider {
+  const apiKey = provider.auth.apiKey
+  if (!apiKey) return provider
+  const resolve: typeof apiKey.resolve = async input => {
+    const result = await apiKey.resolve(input)
+    return result && { ...result, auth: { ...result.auth, headers: undefined } }
+  }
+  return { ...provider, auth: { ...provider.auth, apiKey: { ...apiKey, resolve } } }
+}
 
 // What this session's calls within IDLE_MS say about provider: the slot of the
 // last call unless the provider rejected that slot after it, and every slot
@@ -53,10 +81,17 @@ export default async function providerSlots(pi: ExtensionAPI) {
     refreshOnCreate: false,
     allowModelNetwork: false,
   })
+  const load = Symbol()
   const bases = new Map<string, Provider>()
+  // Why a covered provider keeps Pi's own copy.
+  const unrouted = new Map<string, string>()
+  // Whether Pi needs a key from each routed provider, and the composition of
+  // the provider that said so.
+  const standIns = new Map<string, { composed: Provider; needed: boolean }>()
   const aliases = new Set<string>()
   const pending = new Map<string, Promise<{ slot: string; resolved: Resolved }>>()
   let session: ExtensionContext["sessionManager"]
+  let registry: Registry
 
   const isAlias = (provider: string, id: string) => new RegExp(`^${provider}\\d{2}$`).test(id)
   const stored = async () => (await accounts.listCredentials()).map(credential => credential.providerId)
@@ -128,16 +163,26 @@ export default async function providerSlots(pi: ExtensionAPI) {
   const send = (base: Provider, simple: boolean) => (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) =>
     lazyStream(model, async () => {
       const { slot, resolved } = await slotFor(base.id)
+      const { apiKey, headers, baseUrl } = resolved.auth
+      // Pi resolves a registered config's per-model headers from the
+      // registration, which the routed copy replaced.
+      const perModel = accounts.getRegisteredProviderConfig(base.id)?.models?.some(entry => entry.headers)
+        ? (await accounts.getAuth(model, { apiKey, env: resolved.env }))?.auth.headers
+        : undefined
       // Only a dispatched call keeps the session on its slot. This records it
       // as the shared choice settles; the dispatch below does not await.
       options?.signal?.throwIfAborted()
       pi.appendEntry(ENTRY, { provider: base.id, slot })
-      const { apiKey, headers, baseUrl } = resolved.auth
-      const inherited = Object.entries(options?.headers ?? {}).filter(([name]) => !CREDENTIAL_HEADERS.has(name.toLowerCase()))
+      // Pi built `authHeader` from the stand-in key; the slot's key takes its place.
+      const bearer = bearsStandIn(options?.headers)
       const request: SimpleStreamOptions = {
         ...options,
         apiKey,
-        headers: { ...Object.fromEntries(inherited), ...headers },
+        headers: {
+          ...withoutCredentials({ ...perModel, ...options?.headers }),
+          ...(bearer && { Authorization: `Bearer ${apiKey}` }),
+          ...headers,
+        },
         env: { ...options?.env, ...resolved.env },
         // A rejected credential leaves this session's next choice.
         onResponse: (response, responseModel) => {
@@ -149,14 +194,15 @@ export default async function providerSlots(pi: ExtensionAPI) {
       return simple ? base.streamSimple(target, context, request) : base.stream(target, context, request)
     }, undefined, options?.signal)
 
-  function route(base: Provider): Provider {
+  function route(base: Provider, displaced: Displaced): Provider {
     const configured = async () => {
       for (const slot of await slots(base.id)) if (await accounts.checkAuth(slot).catch(() => undefined)) return true
       return false
     }
+    const standIn = () => (standIns.get(base.id)?.needed ? { apiKey: STAND_IN } : {})
     return {
       ...base,
-      [ROUTED]: true,
+      [ROUTED]: { load, ...displaced },
       // Pi resolves the canonical provider before every call. Report it ready
       // while any slot is logged in, so a missing canonical login does not
       // block the aliases, and leave resolution and OAuth refresh to the
@@ -166,9 +212,9 @@ export default async function providerSlots(pi: ExtensionAPI) {
           name: base.auth.apiKey?.name ?? base.name,
           login: base.auth.apiKey?.login,
           check: async () => (await configured()) ? { type: "api_key", source: "provider slots" } : undefined,
-          resolve: async () => (await configured()) ? { auth: {}, source: "provider slots" } : undefined,
+          resolve: async () => (await configured()) ? { auth: standIn(), source: "provider slots" } : undefined,
         },
-        ...(base.auth.oauth && { oauth: { ...base.auth.oauth, refresh: async credential => credential, toAuth: async () => ({}) } }),
+        ...(base.auth.oauth && { oauth: { ...base.auth.oauth, refresh: async credential => credential, toAuth: async () => standIn() } }),
       },
       getModels: () => base.getModels(),
       refreshModels: base.refreshModels?.bind(base),
@@ -178,32 +224,102 @@ export default async function providerSlots(pi: ExtensionAPI) {
     } as Provider
   }
 
-  // Routes each covered provider.
+  // What Pi holds for `provider` under any routed copy; undefined while this
+  // load's copy is registered. Another load's copy goes, and Pi gets back
+  // what that copy displaced, which only its mark still holds.
+  function held(provider: string): Displaced | undefined {
+    const mark = (registry.getRegisteredNativeProvider(provider) as Routed | undefined)?.[ROUTED]
+    if (mark?.load === load) return undefined
+    if (mark?.config) pi.registerProvider(provider, mark.config)
+    else if (mark?.native) pi.registerProvider(mark.native)
+    else if (mark) pi.unregisterProvider(provider)
+    return { config: registry.getRegisteredProviderConfig(provider), native: registry.getRegisteredNativeProvider(provider) }
+  }
+
+  // `provider` as Pi holds it, mirrored into the private runtime; undefined
+  // when Pi has no such provider.
+  function mirror(provider: string, { config, native }: Displaced): Provider | undefined {
+    // A config merges in the private runtime as it would in Pi, where the
+    // routed copy has since replaced the previous one. Its provider headers
+    // come back in every slot's auth, so those that carry an account go.
+    if (config) accounts.registerProvider(provider, { ...config, headers: config.headers && withoutCredentials(config.headers) })
+    else if (native) accounts.registerNativeProvider(native)
+    else if (accounts.getRegisteredProviderIds().includes(provider)) accounts.unregisterProvider(provider)
+    // A provider defined only in models.json exists only as Pi composes it.
+    // Pi lays models.json over the routed copy as well, which is where its
+    // headers apply.
+    const composed = accounts.getProvider(provider) ? undefined : registry.getProvider(provider)
+    if (composed) accounts.registerNativeProvider(withoutAuthHeaders(composed))
+    return accounts.getProvider(provider)
+  }
+
+  // Puts this load's routed copy in place of what Pi holds for `provider`.
+  // Nothing here awaits, so no registration arrives between reading what Pi
+  // holds and replacing it.
+  function place(provider: string, ids: readonly string[]) {
+    const displaced = held(provider)
+    if (!displaced) return
+    const base = mirror(provider, displaced)
+    if (!base) {
+      bases.delete(provider)
+      return
+    }
+    bases.set(provider, base)
+    for (const id of ids) if (isAlias(provider, id)) addAlias(id, base)
+    // Lets a host without a prompt for `/slots add` offer the next login.
+    addAlias(nextAlias(provider, ids), base)
+    pi.registerProvider(route(base, displaced))
+  }
+
+  // Pi builds a models.json `authHeader` from the key a provider resolves and
+  // refuses the call without one, so the routed copy resolves a stand-in for
+  // it. Other extensions read that key as well, so only a provider Pi asks a
+  // key of resolves it: Pi's auth for one of that provider's models fails
+  // without the stand-in and carries it as a bearer with it. Asked again once
+  // Pi has composed the provider anew.
+  async function probe(provider: string) {
+    const composed = registry.getProvider(provider)
+    const model = composed?.getModels()[0]
+    if (!composed || !model || standIns.get(provider)?.composed === composed) return
+    const auth = await registry.getApiKeyAndHeaders(model)
+    standIns.set(provider, { composed, needed: !auth.ok || bearsStandIn(auth.headers) })
+  }
+
+  // Routes each covered provider, whichever way Pi got it. Pi announces no
+  // registration, and another extension's replaces the routed copy (Command
+  // Code registers again when its catalog refreshes), so this runs wherever
+  // Pi is about to call a model. A provider that cannot be mirrored, such as
+  // a registered config that is valid only together with models.json, keeps
+  // Pi's own copy and leaves the others routed.
   async function attach(ctx: ExtensionContext) {
     session = ctx.sessionManager
+    registry = ctx.modelRegistry
     const ids = await stored()
     for (const provider of Object.keys(KINDS)) {
-      // Another extension's provider (Command Code) is the base as registered;
-      // built-ins come from the private runtime.
-      const native = ctx.modelRegistry.getRegisteredNativeProvider(provider)
-      const base = native && !(ROUTED in native) ? native : accounts.getProvider(provider)
-      if (!base) continue
-      if (base === native) accounts.registerNativeProvider(base)
-      bases.set(provider, base)
-      for (const id of ids) if (isAlias(provider, id)) addAlias(id, base)
-      // Lets a host without a prompt for `/slots add` offer the next login.
-      addAlias(nextAlias(provider, ids), base)
-      pi.registerProvider(route(base))
+      try {
+        place(provider, ids)
+        unrouted.delete(provider)
+      } catch (error) {
+        bases.delete(provider)
+        unrouted.set(provider, error instanceof Error ? error.message : String(error))
+      }
     }
+    for (const provider of bases.keys()) await probe(provider)
   }
 
   pi.on("session_start", (_event, ctx) => attach(ctx))
+  pi.on("input", (_event, ctx) => attach(ctx))
+  pi.on("context", (_event, ctx) => attach(ctx))
+  pi.on("session_before_compact", (_event, ctx) => attach(ctx))
+  pi.on("session_before_tree", (_event, ctx) => attach(ctx))
+  pi.on("cache_warming_decision", (_event, ctx) => attach(ctx))
 
   pi.registerCommand("slots", {
     description: "Provider slots: /slots shows them, /slots add <provider> adds one",
     handler: async (args, ctx) => {
       const [action, provider] = args.trim().split(/\s+/)
       try {
+        await attach(ctx)
         if (action === "add") {
           const base = bases.get(provider)
           if (!base) throw new Error(`Usage: /slots add <${[...bases.keys()].join("|")}>`)
@@ -221,6 +337,7 @@ export default async function providerSlots(pi: ExtensionAPI) {
             lines.push(`${id} (this session: ${slot ?? "none"}${refused})`)
             for (const measured of await quotas(id, known)) lines.push(`  ${measured.slot}: ${describe(KINDS[id], measured, now)}`)
           }
+          for (const [id, reason] of unrouted) lines.push(`${id}: not routed, uses its own login: ${reason}`)
           ctx.ui.notify(lines.join("\n"), "info")
         } else {
           throw new Error("Usage: /slots, or /slots add <provider>")

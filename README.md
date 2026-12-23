@@ -10,7 +10,7 @@ Each session stays on the account it was given until it goes an hour without a m
 pi install git:github.com/undervoke/provider-slots
 ```
 
-Covers `openai-codex`, `opencode-go`, and `commandcode` when a Command Code provider is installed. The canonical provider is the first slot; each extra slot is a provider id such as `openai-codex02` that holds only a login.
+Covers `openai-codex`, `opencode-go`, and `commandcode` when a Command Code provider is installed or defined in `models.json`. The canonical provider is the first slot; each extra slot is a provider id such as `openai-codex02` that holds only a login.
 
 - `/login` lists each provider's next empty slot. Once it is signed in, `/slots add <provider>` lists another in the same session.
 - `/logout` removes a slot: pick it from the list.
