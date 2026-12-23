@@ -90,6 +90,7 @@ export default async function providerSlots(pi: ExtensionAPI) {
     refreshOnCreate: false,
     allowModelNetwork: false,
   })
+  const builtins = new Map(Object.keys(KINDS).map(id => [id, accounts.getProvider(id)]))
   const load = Symbol()
   const bases = new Map<string, Provider>()
   // Why a covered provider keeps Pi's own copy.
@@ -174,6 +175,26 @@ export default async function providerSlots(pi: ExtensionAPI) {
     aliases.add(id)
   }
 
+  // `model` with the endpoint a registered config gives it. Pi lays
+  // models.json over the routed copy, which contains the config, while a
+  // config on its own comes before models.json. A config can change its models
+  // as it runs, so a value counts as its own when it states one or when the
+  // built-in provider has another. An endpoint the caller changed stays.
+  function endpoint(base: Provider, model: Model<Api>): Model<Api> {
+    const config = accounts.getRegisteredProviderConfig(base.id)
+    const listed = registry.find(base.id, model.id)
+    if (!config || model.api !== listed?.api || model.baseUrl !== listed.baseUrl) return model
+    const same = ({ id }: { id: string }) => id === model.id
+    const entry = config.models?.find(same)
+    const own = base.getModels().find(same)
+    // Only models.json defines it: a config that lists models drops it in Pi.
+    if (!own) return config.models ? model : { ...model, baseUrl: config.baseUrl ?? model.baseUrl }
+    const shipped = builtins.get(base.id)?.getModels() ?? []
+    const api = (entry && (entry.api ?? config.api)) || own.api !== shipped.find(same)?.api
+    const baseUrl = entry?.baseUrl ?? config.baseUrl ?? !shipped.some(other => other.baseUrl === own.baseUrl)
+    return { ...model, api: api ? own.api : model.api, baseUrl: baseUrl ? own.baseUrl : model.baseUrl }
+  }
+
   // Sends one call of `base` through the session's slot.
   const send = (base: Provider, simple: boolean) => (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) =>
     lazyStream(model, async () => {
@@ -205,7 +226,7 @@ export default async function providerSlots(pi: ExtensionAPI) {
           return options?.onResponse?.(response, responseModel)
         },
       }
-      const target = baseUrl ? { ...model, baseUrl } : model
+      const target = baseUrl ? { ...endpoint(base, model), baseUrl } : endpoint(base, model)
       return simple ? base.streamSimple(target, context, request) : base.stream(target, context, request)
     }, undefined, options?.signal)
 
