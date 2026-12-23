@@ -1,6 +1,6 @@
 {
   "name": "provider-slots",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Pi extension and OpenCode plugin that pick one of a provider's accounts per session by remaining quota",
   "license": "MIT",
