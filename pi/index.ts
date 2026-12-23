@@ -188,6 +188,8 @@ export default async function providerSlots(pi: ExtensionAPI) {
       if (base === native) accounts.registerNativeProvider(base)
       bases.set(provider, base)
       for (const id of ids) if (isAlias(provider, id)) addAlias(id, base)
+      // Lets a host without a prompt for `/slots add` offer the next login.
+      addAlias(nextAlias(provider, ids), base)
       pi.registerProvider(route(base))
     }
   })

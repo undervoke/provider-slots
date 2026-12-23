@@ -12,7 +12,7 @@ pi install git:github.com/undervoke/provider-slots
 
 Covers `openai-codex`, `opencode-go`, and `commandcode` when a Command Code provider is installed. The canonical provider is the first slot; each extra slot is a provider id such as `openai-codex02` that holds only a login.
 
-- `/slots add <provider>` adds the next slot; log in to it with `/login <slot>`.
+- `/login` lists each provider's next empty slot. Once it is signed in, `/slots add <provider>` lists another in the same session.
 - `/logout` removes a slot: pick it from the list.
 - `/slots` shows each slot's quota and the slot the current session uses.
 
